@@ -60,126 +60,155 @@ export default function App() {
     return ()=>{(host as any).__cleanup?.();};
   },[]);
 
-  useEffect(()=>{if(!camer  useEffect(() => {
-    if (!camera || !video.current) return;
+  const fireworks=()=>{setMode('burst');setStatus('✨ 星尘已绽放');window.setTimeout(()=>setMode('tree'),1800);};
+
+  useEffect(() => {
+    if (!camera) return;
     let alive = true;
     let stream: MediaStream | null = null;
     let raf = 0;
+    let lastFrame = 0;
     let burstTimer = 0;
     let candidate = '';
     let candidateFrames = 0;
     let activeGesture = '';
-    let lastStatusAt = 0;
+
+    const stopWithMessage = (message: string) => {
+      if (!alive) return;
+      setStatus(message);
+      setCamera(false);
+    };
 
     const start = async () => {
       try {
+        if (!window.isSecureContext) {
+          stopWithMessage('摄像头需要 HTTPS 页面，请通过正式网站打开');
+          return;
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          stopWithMessage('当前微信内置浏览器不支持实时摄像头，请尝试右上角用系统浏览器打开');
+          return;
+        }
         setStatus('正在请求摄像头权限…');
         stream = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+          video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 30 } }
         });
         if (!alive || !video.current) return;
         video.current.srcObject = stream;
+        video.current.muted = true;
+        video.current.playsInline = true;
         await video.current.play();
-        setStatus('摄像头已连接，正在加载手势识别…');
 
-        const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-        const modelAssetPath = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
-        const common = {
-          runningMode: 'VIDEO' as const, numHands: 2,
-          minHandDetectionConfidence: 0.45, minHandPresenceConfidence: 0.45, minTrackingConfidence: 0.45
-        };
-        try {
-          handRef.current = await HandLandmarker.createFromOptions(vision, {
-            ...common, baseOptions: { modelAssetPath, delegate: 'GPU' }
-          });
-        } catch (gpuError) {
-          console.warn('GPU 初始化失败，改用 CPU：', gpuError);
-          handRef.current = await HandLandmarker.createFromOptions(vision, {
-            ...common, baseOptions: { modelAssetPath, delegate: 'CPU' }
-          });
-        }
+        setStatus('摄像头已连接，正在加载手势模型…');
+        const vision = await FilesetResolver.forVisionTasks(
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+        );
         if (!alive) return;
-        setStatus('识别已启动 · 请把手掌放在镜头前');
+        const modelAssetPath = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+        handRef.current = await HandLandmarker.createFromOptions(vision, {
+          runningMode: 'VIDEO',
+          numHands: 2,
+          minHandDetectionConfidence: 0.4,
+          minHandPresenceConfidence: 0.4,
+          minTrackingConfidence: 0.4,
+          baseOptions: { modelAssetPath, delegate: 'CPU' }
+        });
+        if (!alive) return;
+        setStatus('识别已就绪 · 手掌对准镜头试试');
 
         const classify = (lm: any[]) => {
-          const wrist = lm[0], tips = [8, 12, 16, 20], pips = [6, 10, 14, 18];
-          const extended = tips.map((tip, i) =>
-            Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y) >
-            Math.hypot(lm[pips[i]].x - wrist.x, lm[pips[i]].y - wrist.y) * 1.12
-          );
-          const palmWidth = Math.max(Math.hypot(lm[5].x - lm[17].x, lm[5].y - lm[17].y), 0.001);
-          const pinch = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) / palmWidth;
-          if (pinch < 0.42 && extended[1] && extended[2] && extended[3]) return 'ok';
+          const wrist = lm[0];
+          const extended = [8, 12, 16, 20].map((tip, i) => {
+            const pip = [6, 10, 14, 18][i];
+            return Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y) >
+              Math.hypot(lm[pip].x - wrist.x, lm[pip].y - wrist.y) * 1.08;
+          });
+          const palm = Math.max(Math.hypot(lm[5].x - lm[17].x, lm[5].y - lm[17].y), 0.001);
+          const pinch = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) / palm;
+          if (pinch < 0.48 && extended[1] && extended[2] && extended[3]) return 'ok';
           const count = extended.filter(Boolean).length;
           if (count >= 3) return 'open';
           if (count <= 1) return 'fist';
           return '';
         };
 
-        const detect = () => {
+        const detect = (now: number) => {
           if (!alive || !video.current || !handRef.current) return;
+          raf = requestAnimationFrame(detect);
+          if (now - lastFrame < 66 || video.current.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+          lastFrame = now;
           try {
-            if (video.current.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-              const result = handRef.current.detectForVideo(video.current, performance.now());
-              const hands = result.landmarks ?? [];
-              let gesture = '';
-              if (hands.length >= 2) {
-                const bothOpen = classify(hands[0]) === 'open' && classify(hands[1]) === 'open';
-                const spread = Math.hypot(hands[0][9].x - hands[1][9].x, hands[0][9].y - hands[1][9].y);
-                if (bothOpen && spread > 0.28) gesture = 'doubleOpen';
-              } else if (hands.length === 1) {
-                gesture = classify(hands[0]);
-              }
+            const result = handRef.current.detectForVideo(video.current, now);
+            const hands = result.landmarks ?? [];
+            let gesture = '';
+            if (hands.length >= 2) {
+              const bothOpen = classify(hands[0]) === 'open' && classify(hands[1]) === 'open';
+              const distance = Math.hypot(hands[0][9].x - hands[1][9].x, hands[0][9].y - hands[1][9].y);
+              if (bothOpen && distance > 0.28) gesture = 'doubleOpen';
+            } else if (hands.length === 1) {
+              gesture = classify(hands[0]);
+            }
 
-              if (gesture) {
-                if (gesture === candidate) candidateFrames++;
-                else { candidate = gesture; candidateFrames = 1; }
-                if (candidateFrames >= 5 && activeGesture !== gesture) {
-                  activeGesture = gesture;
-                  if (gesture === 'fist') { setMode('tree'); setStatus('✊ 握拳 · 粒子聚合'); }
-                  else if (gesture === 'open') { setMode('burst'); setStatus('🖐 张掌 · 粒子散开'); }
-                  else if (gesture === 'ok') { setTheme(value => (value + 1) % 3); setStatus('👌 OK · 已切换主题'); }
-                  else if (gesture === 'doubleOpen') {
-                    burstPulse.current = 1; setMode('burst'); setStatus('✨ 双手张开 · 超级绽放');
-                    window.clearTimeout(burstTimer);
-                    burstTimer = window.setTimeout(() => {
-                      if (alive) { setMode('tree'); setStatus('✨ 星光缓缓落下'); }
-                    }, 1800);
-                  }
-                }
-              } else {
-                candidate = ''; candidateFrames = 0; activeGesture = '';
-                if (hands.length === 0 && performance.now() - lastStatusAt > 1800) {
-                  lastStatusAt = performance.now();
-                  setStatus('请将手掌举到镜头前，保持在画面中央');
-                }
+            if (!gesture) {
+              candidate = '';
+              candidateFrames = 0;
+              activeGesture = '';
+              return;
+            }
+            if (gesture === candidate) candidateFrames++;
+            else { candidate = gesture; candidateFrames = 1; }
+
+            if (candidateFrames >= 4 && activeGesture !== gesture) {
+              activeGesture = gesture;
+              if (gesture === 'fist') {
+                setMode('tree');
+                setStatus('✊ 握拳 · 粒子聚合');
+              } else if (gesture === 'open') {
+                setMode('burst');
+                setStatus('🖐 张掌 · 粒子散开');
+              } else if (gesture === 'ok') {
+                setTheme(value => (value + 1) % 3);
+                setStatus('👌 OK · 切换主题');
+              } else if (gesture === 'doubleOpen') {
+                burstPulse.current = 1;
+                setMode('burst');
+                setStatus('✨ 双手张开 · 超级绽放');
+                window.clearTimeout(burstTimer);
+                burstTimer = window.setTimeout(() => {
+                  if (alive) { setMode('tree'); setStatus('✨ 星光缓缓落下'); }
+                }, 1800);
               }
             }
           } catch (error) {
-            console.error('手势识别帧处理失败：', error);
-            if (performance.now() - lastStatusAt > 2500) {
-              lastStatusAt = performance.now();
-              setStatus('识别暂时中断，请重新开启摄像头');
-            }
+            console.error('MediaPipe detectForVideo failed:', error);
+            stopWithMessage('手势识别运行失败，请重新开启摄像头或使用系统浏览器');
           }
-          raf = requestAnimationFrame(detect);
         };
-        detect();
+        raf = requestAnimationFrame(detect);
       } catch (error) {
-        console.error('摄像头或手势识别启动失败：', error);
+        console.error('Camera / hand model startup failed:', error);
         const message = error instanceof Error ? error.message : String(error);
-        setStatus(message.includes('NotAllowed') ? '摄像头权限被拒绝，请在浏览器设置中允许访问' : '手势启动失败，请检查网络、摄像头权限后重试');
-        setCamera(false);
+        if (message.includes('NotAllowed') || message.includes('Permission')) {
+          stopWithMessage('摄像头权限未开启，请在微信/系统设置中允许访问');
+        } else if (message.includes('NotFound')) {
+          stopWithMessage('没有检测到可用摄像头');
+        } else {
+          stopWithMessage('摄像头或手势模型加载失败，请检查网络后重试；也可用系统浏览器打开');
+        }
       }
     };
 
     start();
     return () => {
-      alive = false; cancelAnimationFrame(raf); window.clearTimeout(burstTimer);
+      alive = false;
+      cancelAnimationFrame(raf);
+      window.clearTimeout(burstTimer);
       stream?.getTracks().forEach(track => track.stop());
-      handRef.current?.close(); handRef.current = null;
+      handRef.current?.close();
+      handRef.current = null;
     };
-  }, [camera]);etMode('burst');setStatus('✨ 星尘已绽放');window.setTimeout(()=>setMode('tree'),1800);};
+  }, [camera]);
+
   return <main className="app"><div className="scene" ref={mount}/><div className="vignette"/><header className="top"><div className="brand">NOËL <span>✦</span></div><div className="year">A LITTLE CHRISTMAS MAGIC · 2026</div></header><section className="hero"><p className="eyebrow">LET THE MAGIC BEGIN</p><h1>Merry <em>Christmas</em></h1><p className="sub">愿每一束微光，都照亮心中的愿望</p></section><div className="hint"><span className="pulse"/> {status}</div><div className="controls"><button className={`action-main ${mode==='tree'?'active':''}`} onClick={()=>{setMode('tree');setStatus('✦ 粒子正在聚合成圣诞树');}}><b>✦</b><span>聚合</span></button><button className="action-main" onClick={fireworks}><b>✧</b><span>绽放</span></button></div><div className="utility-controls"><button className={snow?'active':''} onClick={()=>setSnow(v=>!v)} aria-label="切换飘雪"><b>❄</b><span>{snow?'飘雪开启':'飘雪关闭'}</span></button><button onClick={()=>setTheme(v=>(v+1)%3)} aria-label="切换主题"><b>◉</b><span>切换主题</span></button></div><div className="bottom"><button className={`camera ${camera?'on':''}`} onClick={()=>setCamera(v=>!v)}>{camera?'◉ 关闭手势识别':'◎ 开启摄像头手势'}</button><p>握拳聚合　·　张掌绽放　·　OK 切换主题</p><p>双手张开，触发超级绽放</p></div><video ref={video} className="hidden-video" playsInline muted/><div className="corner">MADE WITH ✦ FOR YOU</div></main>;
 }
