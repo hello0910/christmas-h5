@@ -118,48 +118,62 @@ export default function App() {
         setStatus('识别已就绪 · 手掌对准镜头试试');
 
         const classify = (lm: any[]) => {
-          const wrist = lm[0];
-          const extended = [8, 12, 16, 20].map((tip, i) => {
-            const pip = [6, 10, 14, 18][i];
-            return Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y) >
-              Math.hypot(lm[pip].x - wrist.x, lm[pip].y - wrist.y) * 1.08;
+          // Compare each fingertip with its own knuckle, not the wrist.
+          // This is less sensitive to hand size and camera distance on Android.
+          const mcp = [5, 9, 13, 17], pip = [6, 10, 14, 18], tip = [8, 12, 16, 20];
+          const extended = tip.map((t, i) => {
+            const base = lm[mcp[i]], joint = lm[pip[i]], end = lm[t];
+            const tipDistance = Math.hypot(end.x - base.x, end.y - base.y);
+            const jointDistance = Math.hypot(joint.x - base.x, joint.y - base.y);
+            return tipDistance > jointDistance * 1.18;
           });
           const palm = Math.max(Math.hypot(lm[5].x - lm[17].x, lm[5].y - lm[17].y), 0.001);
           const pinch = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) / palm;
-          if (pinch < 0.48 && extended[1] && extended[2] && extended[3]) return 'ok';
+          if (pinch < 0.38 && extended[1] && extended[2] && extended[3]) return 'ok';
           const count = extended.filter(Boolean).length;
           if (count >= 3) return 'open';
           if (count <= 1) return 'fist';
-          return '';
+          return 'neutral';
         };
 
+        let noGestureFrames = 0;
+        let lastDiagnosticAt = 0;
         const detect = (now: number) => {
           if (!alive || !video.current || !handRef.current) return;
           raf = requestAnimationFrame(detect);
-          if (now - lastFrame < 66 || video.current.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+          if (now - lastFrame < 90 || video.current.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
           lastFrame = now;
           try {
             const result = handRef.current.detectForVideo(video.current, now);
             const hands = result.landmarks ?? [];
             let gesture = '';
             if (hands.length >= 2) {
-              const bothOpen = classify(hands[0]) === 'open' && classify(hands[1]) === 'open';
+              const first = classify(hands[0]), second = classify(hands[1]);
               const distance = Math.hypot(hands[0][9].x - hands[1][9].x, hands[0][9].y - hands[1][9].y);
-              if (bothOpen && distance > 0.28) gesture = 'doubleOpen';
+              if (first === 'open' && second === 'open' && distance > 0.25) gesture = 'doubleOpen';
+              else if (first === 'open' || second === 'open') gesture = 'open';
+              else if (first === 'fist' || second === 'fist') gesture = 'fist';
             } else if (hands.length === 1) {
-              gesture = classify(hands[0]);
+              const detected = classify(hands[0]);
+              if (detected !== 'neutral') gesture = detected;
             }
 
             if (!gesture) {
               candidate = '';
               candidateFrames = 0;
-              activeGesture = '';
+              noGestureFrames++;
+              if (noGestureFrames >= 5) activeGesture = '';
+              if (now - lastDiagnosticAt > 1400) {
+                lastDiagnosticAt = now;
+                setStatus(hands.length ? '已看到手掌 · 请明显地握拳或张开五指' : '摄像头正常 · 请把整只手放进画面中央');
+              }
               return;
             }
+            noGestureFrames = 0;
             if (gesture === candidate) candidateFrames++;
             else { candidate = gesture; candidateFrames = 1; }
 
-            if (candidateFrames >= 4 && activeGesture !== gesture) {
+            if (candidateFrames >= 3 && activeGesture !== gesture) {
               activeGesture = gesture;
               if (gesture === 'fist') {
                 setMode('tree');
